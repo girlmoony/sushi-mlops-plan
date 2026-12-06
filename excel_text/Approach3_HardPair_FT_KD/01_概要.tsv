@@ -1,0 +1,32 @@
+Approach ③：Hard Pair Fine-tuning + KD Loss
+寿司ネタ認識モデル（EfficientNet-Lite1）誤認識ペア改善 ― 設計・レビュー資料
+
+前提条件
+ベースモデル	EfficientNet-Lite1（入力 256×256、特徴量 1280 次元）
+ベース重み	1117fair_imagenet_lr01_s2_e350_local（Teacher としても使用）
+学習データ	/home/hirayama/neta_recognition/datasets/overheadmodel/1117fair
+現状精度	同分布テスト Top-1：99.3%／店舗画像 10 万枚 Top-1：98.23%
+目的	対象 14 ペア（11 グループ）の誤認識を改善する。ただし、それ以外のクラスの精度は劣化させない
+制約	ネットワーク構造は変更しない（重みのみ更新）。既存の ONNX → Ambarella CVflow（Calibration・量子化・BIN 変換）フローをそのまま使う
+
+手法の構成
+学習範囲	全層 Fine-tuning（BN の統計量は固定を推奨）
+サンプリング	Hard Pair 対象クラスを 3 倍の頻度でサンプリング（Oversampling）
+Loss ①	通常 CE：全クラスでの分類
+Loss ②	Pair CE：グループ内の 2〜3 クラスだけで softmax を取る CE（対象サンプルのみ）
+Loss ③	KD Loss：既存重みを Teacher にする。混同している対象クラスを除外し、再正規化した分布で蒸留する
+狙い	CE + Pair CE でペア間の判別境界を改善し、KD で非対象クラスの予測分布を固定して破滅的忘却を防ぐ
+
+シート構成
+構成図	Teacher / Student / Loss の関係図
+対象ペア	改善対象 14 ペアとグループ（11 グループ）の定義
+Loss設計	各 Loss の定義、Mask の仕様、実装上の注意
+学習設定	推奨ハイパーパラメータ（初期値）
+実装チェック	hardpair_kd.py のレビュー項目（ステータス記入欄あり）
+評価_全体	全体精度と劣化判定（記入欄あり）
+評価_ペア別	ペアごとの誤認識数と改善率（記入欄あり）
+評価_クラス劣化	非対象クラスの劣化監視（記入欄あり）
+デプロイ	ONNX → CVflow → BIN の手順と確認ポイント
+リスク	リスクと対策
+
+凡例	黄色セル＝入力欄（結果・ステータスを記入）／灰色行＝記入例

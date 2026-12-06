@@ -1,0 +1,15 @@
+Approach① Pair専用MLP（2段階分類）概要
+誤認識ペア改善のための3手法のうち①の設計まとめ（2026-12-06）
+
+項目	内容
+目的	既存モデルで混同しやすい14ペア（11グループ）の誤認識を減らす。ペア以外のクラスの精度は劣化させない。
+ベースモデル	EfficientNet-Lite1、入力256×256、GAP後特徴1280次元。重みは凍結（再学習しない）。
+既存重み	1117fair_imagenet_lr01_s2_e350_local
+現状精度	同分布テスト Top-1 99.3% ／ 店舗10万枚 Top-1 98.23%
+方式	既存モデルのTop-1がHard Pair Groupのクラスのときだけ、そのグループ専用MLPで再分類する。それ以外は既存モデルの結果をそのまま使う。
+専用MLP	11グループごとに1個、計11個。入力は共通の1280次元特徴。出力はグループ内のクラス数（2または3）。
+非劣化の保証	既存分類ヘッドの重み・出力は不変。グループ外のクラスは構造的に結果が変わらない。リスクは「ルーティングされた正解サンプルの改悪」のみ。
+デプロイ形態	1つのONNXに既存分類ヘッド＋11個のMLP（計12個の並列分類器）を持たせる → ONNX Simplifier → Ambarella CVflow（Calibration・量子化・BIN変換）→ ルーティングと統合はCPU後処理。
+関連ファイル	train_neta_recognition_lite1_pair_mlp.py（①学習）／hard_pair_utils.py（共通部品）／hard_pairs.txt（対象ペア）／test_neta_recognition_lite1_new_approach.py（評価）／run_train_end.sh（学習ループに追加）
+
+処理フロー図

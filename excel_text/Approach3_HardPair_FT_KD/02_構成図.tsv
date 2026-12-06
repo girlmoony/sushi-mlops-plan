@@ -1,0 +1,40 @@
+構成図：Teacher-Student + Masked KD
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+図の説明
+	同一の入力画像	Teacher と Student には同じ Augmentation 後の Tensor を入れる（別々に Augment すると KD の教師信号がずれる）
+	Teacher Model	既存モデル（1117fair）。重みは固定し、eval モード・no_grad で推論する
+	Student Model	Fine-tuning するモデル。全層が学習対象。構造は Teacher と同じ
+	KD Loss	非対象クラスの予測分布を拘束し、既存モデルの有効な知識を保持する。対象混同クラスは除外する
+	CE + Pair CE	正解ラベル（Hard Pair は 3 倍サンプリング）で学習し、ペア間の判別境界を改善する
+	Total Loss	CE + α·PairCE + β·T²·KD。勾配は Student のみ更新する

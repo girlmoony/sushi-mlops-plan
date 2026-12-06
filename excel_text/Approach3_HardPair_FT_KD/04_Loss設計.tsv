@@ -1,0 +1,16 @@
+Loss 設計
+
+項目	定義	仕様・推奨	実装上の注意
+通常 CE	全クラスの logits に対する Cross Entropy	全サンプルに適用	Label smoothing を使う場合はベース学習と同じ設定に揃える
+Pair CE	対象サンプルについて、所属グループのクラスの logits だけで softmax → CE	GT が Hard グループに属するサンプルのみに適用。2 クラスグループは 2-way、3 クラスグループは 3-way	3 クラスグループを 2 つのペアに分けない。必要に応じて Additive margin を追加（量子化後に結果が反転しにくくなる）
+KD Loss（Masked）	KL( softmax(t/T) ‖ softmax(s/T) ) × T²。除外クラスを Mask してから再正規化	Hard サンプル：所属グループの全クラス（GT を含む）を除外。非 Hard サンプル：Mask しない（完全な KD）	Teacher と Student の両方に同じ Mask を掛ける。Mask 値は -inf ではなく -1e4（0×log0 による NaN を防ぐ。fp16 でも安全）
+Total Loss	CE + α·PairCE + β·KD	初期値：α=0.5、β=1〜2、T=4（学習設定シート参照）	非 Hard サンプルは KD が主に拘束するよう、β はやや大きめにする
+Teacher	既存重み 1117fair	eval() + torch.no_grad()。Student と同じ Augment 後の Tensor を入力	Teacher が train モードだと BN 統計が変わり、教師信号が不安定になる
+
+Masked KD 参考実装（PyTorch）
+def masked_kd(s_logits, t_logits, excl_mask, T=4.0):
+    # excl_mask: [B, C] bool, True = 除外するクラス
+    s = s_logits.masked_fill(excl_mask, -1e4) / T
+    t = t_logits.masked_fill(excl_mask, -1e4) / T
+    return F.kl_div(F.log_softmax(s, 1), F.softmax(t, 1),
+"                    reduction=""batchmean"") * T * T"

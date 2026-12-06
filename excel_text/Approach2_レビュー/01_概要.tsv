@@ -1,0 +1,16 @@
+Approach ② レビュー：GAP+GMP+Focal Loss MLPヘッド
+作成日：2026-12-07
+既存分類器を残して「補正量だけを学習する」② の構成は、「他クラスを劣化させない」という目標に合っている。本ブックはその安全性を担保するための確認点と改善案をまとめたもの。
+
+項目	内容
+Backbone	EfficientNet-Lite1、入力 256×256、最終特徴マップ 約 8×8×1280（stride 32）
+現状精度	同分布 Top-1 99.3%、店舗 10 万枚 Top-1 98.23%
+目標	Hard Pair 14 組を改善し、他クラスは劣化させない
+対象ペア	14 ペア、連結関係で 11 グループに集約
+方式 ②	GAP と GMP を結合した特徴を MLP ヘッドに入力し、出力を既存分類器の logits に加算。Focal Loss で学習、ペアのクラスは重み 2 倍
+学習開始時	加算構成のため、既存重みと同じ精度から始まる想定
+デプロイ	PyTorch → ONNX → ONNX Simplifier → Ambarella CVflow → Calibration → 量子化 → BIN
+
+シート構成：GAP・GMP図解 ／ レビュー項目 ／ 評価指標
+
+方式 ② の構成図：最終 logits = 既存分類器の Logits₀ + 追加 MLP Head の ΔLogits
