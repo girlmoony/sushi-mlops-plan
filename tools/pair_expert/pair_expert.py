@@ -5,6 +5,10 @@
 且两者概率差 < tau_margin 时，才交给专家（stage 2）在这两类之间重判；
 专家对改判结果的置信度 > tau_conf 才覆盖主模型。
 
+专家 = 冻结的主模型 backbone + 一个小分类头（每个 pair 类一个输出）。
+backbone 完全不更新，主模型和专家共用同一次 backbone 前向，部署时只多一个很小的 FC。
+专家 ckpt 里只存这个小 head。
+
 结构上的保证：gate 只在 top-1 ∈ pair 时触发，所以真实类别不在 pair 里的样本
 本来就已经错了，改判也不会让它"由对变错"。非 pair 类的精度不受影响。
 
@@ -123,6 +127,30 @@ def freeze_bn(model):
             m.eval()
 
 
+def features(model, x):
+    """backbone 输出的 1280 维特征（GAP 之后、FC 之前）"""
+    return model.forward_head(model.forward_features(x), pre_logits=True)
+
+
+class ExpertHead(nn.Module):
+    """冻结 backbone 之上的小分类头：每个 pair 类一个 logit（14 对 → 28 个输出）。
+    输出补齐成 400 类方便与主模型对照，非 pair 类填 -1e4。"""
+
+    def __init__(self, feat_dim, num_classes, pair_cls, init_fc=None):
+        super().__init__()
+        self.fc = nn.Linear(feat_dim, len(pair_cls))
+        self.register_buffer("cls_idx", torch.tensor(pair_cls, dtype=torch.long))
+        self.C = num_classes
+        if init_fc is not None:
+            with torch.no_grad():
+                self.fc.weight.copy_(init_fc.weight[pair_cls])
+                self.fc.bias.copy_(init_fc.bias[pair_cls])
+
+    def forward(self, f):
+        out = f.new_full((f.shape[0], self.C), -1e4)
+        return out.index_copy(1, self.cls_idx, self.fc(f))
+
+
 # ---------------- 1) 训练专家 ----------------
 def train(args):
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -149,32 +177,29 @@ def train(args):
         ms = torch.cat(ms)
         w[ms < args.hard_margin] = args.hard_boost
         print(f"hard samples: {(ms < args.hard_margin).sum().item()} / {len(tr)}")
-    del main
+    for p in main.parameters():
+        p.requires_grad_(False)  # backbone 和主 FC 完全冻结；main 一直是 eval()，BN 统计量也不变
 
     sampler = WeightedRandomSampler(w, len(tr), replacement=True)
     tr_dl = DataLoader(tr, args.bs, sampler=sampler, num_workers=args.workers, drop_last=True)
     va_dl = DataLoader(va, args.bs, num_workers=args.workers)
 
-    # 专家从主模型权重初始化（保留 400 类的 head，训练时只看组内 logit）
-    expert = load_model(args.main_ckpt, C).to(dev)
-    head = expert.get_classifier()
-    hid = {id(p) for p in head.parameters()}
-    opt = torch.optim.AdamW([
-        {"params": [p for p in expert.parameters() if id(p) not in hid], "lr": args.lr},
-        {"params": head.parameters(), "lr": args.lr * args.head_lr_mult}], weight_decay=1e-4)
+    # 只训练这个小 head（28 个输出），用主模型 FC 的对应行初始化 → 起点 = 主模型
+    head = ExpertHead(main.num_features, C, pair_cls, main.get_classifier()).to(dev)
+    opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.wd)
     total = args.epochs * len(tr_dl)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 0.5 * (1 + math.cos(math.pi * s / total)))
     gm = group_mask.to(dev)
 
     best = -1
     for ep in range(args.epochs):
-        expert.train()
-        if args.freeze_bn:
-            freeze_bn(expert)
+        head.train()
         for x, y in tr_dl:
             x, y = x.to(dev), y.to(dev)
+            with torch.no_grad():
+                f = features(main, x)  # 每个 epoch 增强都不同，所以每次都要重新算特征（只前向，不更新）
             m = gm[y]
-            logp = expert(x).masked_fill(~m, -1e4).log_softmax(1)  # 只在组内做 softmax
+            logp = head(f).masked_fill(~m, -1e4).log_softmax(1)  # 只在组内做 softmax
             # label smoothing 只分配给组内其他类
             eps = 0.05
             tgt = m.float() * (eps / (m.sum(1, keepdim=True) - 1).clamp(min=1))
@@ -185,18 +210,18 @@ def train(args):
             opt.step()
             sched.step()
 
-        expert.eval()
+        head.eval()
         correct = n = 0
         with torch.no_grad():
             for x, y in va_dl:
                 x, y = x.to(dev), y.to(dev)
-                correct += (expert(x).masked_fill(~gm[y], -1e4).argmax(1) == y).sum().item()
+                correct += (head(features(main, x)).masked_fill(~gm[y], -1e4).argmax(1) == y).sum().item()
                 n += len(y)
         acc = correct / max(n, 1)
         print(f"[ep {ep}] loss={loss.item():.4f}  val within-group acc={acc:.4f}")
         if acc > best:
             best = acc
-            torch.save(expert.state_dict(), args.out)
+            torch.save({"head": head.state_dict(), "pair_cls": pair_cls, "pairs": PAIRS}, args.out)
     print(f"best within-group acc={best:.4f} -> {args.out}")
 
 
@@ -204,14 +229,15 @@ def train(args):
 @torch.no_grad()
 def two_stage_predict(main, expert, x, group_of, tau_margin, tau_conf):
     """返回 (最终预测, 主模型预测, 是否触发 gate)；x 是一个 batch"""
-    p = main(x).softmax(1)
+    f = features(main, x)  # 主模型和专家共用同一次 backbone 前向
+    p = main.get_classifier()(f).softmax(1)
     top2p, top2 = p.topk(2, dim=1)
     t1, t2 = top2[:, 0], top2[:, 1]
     g1, g2 = group_of[t1], group_of[t2]
     hit = (g1 >= 0) & (g1 == g2) & ((top2p[:, 0] - top2p[:, 1]) < tau_margin)
     pred = t1.clone()
     if hit.any():
-        e = expert(x[hit])
+        e = expert(f[hit])
         a, b = t1[hit], t2[hit]
         pe = torch.stack([e.gather(1, a[:, None]), e.gather(1, b[:, None])], 1).squeeze(2).softmax(1)
         flip = pe[:, 1] > tau_conf  # 专家认为是 top-2 且足够自信才改判
@@ -224,9 +250,9 @@ def collect(main, expert, loader, dev):
     """缓存主模型概率与专家 logits，校准时不必重复前向"""
     P, E, Y = [], [], []
     for x, y in loader:
-        x = x.to(dev)
-        P.append(main(x).softmax(1).cpu())
-        E.append(expert(x).cpu())
+        f = features(main, x.to(dev))
+        P.append(main.get_classifier()(f).softmax(1).cpu())
+        E.append(expert(f).cpu())
         Y.append(y)
     return torch.cat(P), torch.cat(E), torch.cat(Y)
 
@@ -250,7 +276,9 @@ def _setup(args):
     C = len(c2i)
     group_of, _, _ = build_groups(c2i, PAIRS)
     main = load_model(args.main_ckpt, C).to(dev).eval()
-    expert = load_model(args.expert_ckpt, C).to(dev).eval()
+    ck = torch.load(args.expert_ckpt, map_location="cpu")
+    expert = ExpertHead(main.num_features, C, ck["pair_cls"]).to(dev).eval()
+    expert.load_state_dict(ck["head"])
     return dev, c2i, group_of, main, expert
 
 
@@ -296,13 +324,12 @@ if __name__ == "__main__":
     ap.add_argument("--gate")
     ap.add_argument("--out", default="expert.pth")
     ap.add_argument("--pairs", help="覆盖 PAIRS，如 'a,b;c,d'")
-    ap.add_argument("--epochs", type=int, default=15)
+    ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--bs", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--head_lr_mult", type=float, default=10.0)
+    ap.add_argument("--lr", type=float, default=1e-3, help="只训练 head，可比整体微调大")
+    ap.add_argument("--wd", type=float, default=1e-4, help="weight decay；过拟合时调大")
     ap.add_argument("--hard_boost", type=float, default=3.0, help="难样本采样倍率，1=关闭")
     ap.add_argument("--hard_margin", type=float, default=0.5)
-    ap.add_argument("--freeze_bn", action="store_true")
     ap.add_argument("--max_neg_flip", type=int, default=0, help="校准时允许的'对改错'上限")
     ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args()
