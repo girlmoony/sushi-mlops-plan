@@ -9,7 +9,7 @@
 backbone 完全不更新，主模型和专家共用同一次 backbone 前向，部署时只多一个很小的 FC。
 专家 ckpt 里只存这个小 head。
 
-结构上的保证：gate 只在 top-1 ∈ pair 时触发，所以真实类别不在 pair 里的样本
+结构上的保证：gate 只在这一对占了 top-2 时触发，所以真实类别不在 pair 里的样本
 本来就已经错了，改判也不会让它"由对变错"。非 pair 类的精度不受影响。
 
 步骤
@@ -21,6 +21,10 @@ backbone 完全不更新，主模型和专家共用同一次 backbone 前向，�
   3) 评估（用另一份数据，不要用校准时的数据）
      python pair_expert.py evaluate --data DATA --main_ckpt main.pth --expert_ckpt expert.pth \
             --gate gate.json --eval_dir DATA/test
+  4) 合并成一个部署模型（主模型 + 专家 head + 阈值），保存 .pth 并导出 ONNX
+     python pair_expert.py export --data DATA --main_ckpt main.pth --expert_ckpt expert.pth \
+            --gate gate.json --out merged.pth --onnx merged.onnx --check_dir DATA/val
+     输入/输出与原模型相同（图片 → 400 类 softmax），现场推理程序不用改。
 数据：ImageFolder 结构（DATA/train/<class>/*.png），类名 = 文件夹名
 """
 import argparse, json, math, random
@@ -225,29 +229,90 @@ def train(args):
     print(f"best within-group acc={best:.4f} -> {args.out}")
 
 
-# ---------------- 推理（两段式） ----------------
-@torch.no_grad()
-def two_stage_predict(main, expert, x, group_of, tau_margin, tau_conf):
-    """返回 (最终预测, 主模型预测, 是否触发 gate)；x 是一个 batch"""
-    f = features(main, x)  # 主模型和专家共用同一次 backbone 前向
-    p = main.get_classifier()(f).softmax(1)
-    top2p, top2 = p.topk(2, dim=1)
-    t1, t2 = top2[:, 0], top2[:, 1]
-    g1, g2 = group_of[t1], group_of[t2]
-    hit = (g1 >= 0) & (g1 == g2) & ((top2p[:, 0] - top2p[:, 1]) < tau_margin)
-    pred = t1.clone()
-    if hit.any():
-        e = expert(f[hit])
-        a, b = t1[hit], t2[hit]
-        pe = torch.stack([e.gather(1, a[:, None]), e.gather(1, b[:, None])], 1).squeeze(2).softmax(1)
-        flip = pe[:, 1] > tau_conf  # 专家认为是 top-2 且足够自信才改判
-        pred[hit] = torch.where(flip, b, a)
-    return pred, t1, hit
+# ---------------- 部署用的 gating（不用 TopK/Where/if，可转 ONNX → CVflow） ----------------
+# calibrate / evaluate / 合并后的模型全部用同一个 Gate，保证阈值含义一致。
+K_SHARP = 1000.0
 
 
+def pair_index(c2i, pairs):
+    idx = []
+    for g in pairs:
+        assert len(g) == 2, f"部署用 gating 只支持两类一组：{g}"
+        idx.append((c2i[g[0]], c2i[g[1]]))
+    return idx
+
+
+class Gate(nn.Module):
+    """输入主模型 400 类概率 p 和专家 logits e2（每对 [a,b]），输出改写后的 400 类概率。
+    条件（全部满足才改写这一对）：
+      p_a + p_b > tau_mass                  这一对占了 top-2（替代 TopK）
+      |p_a - p_b| < tau_margin              主模型拿不准
+      |q_a - q_b| > 2*tau_conf - 1          专家有把握（q 是专家在这两类之间的概率）
+    改写：p_a, p_b ← (p_a+p_b) * (q_a, q_b)。两者之和不变，其他类完全不变。"""
+
+    def __init__(self, pair_idx, C, tau_mass, tau_margin, tau_conf, variant="cmp"):
+        super().__init__()
+        K = len(pair_idx)
+        S = torch.zeros(C, 2 * K); P = torch.zeros(2 * K, K); D = torch.zeros(2 * K, K); B = torch.zeros(2 * K)
+        for k, (a, b) in enumerate(pair_idx):
+            S[a, 2 * k] = S[b, 2 * k + 1] = 1
+            P[2 * k, k] = P[2 * k + 1, k] = 1
+            D[2 * k, k], D[2 * k + 1, k] = 1, -1
+            B[2 * k + 1] = 1
+        for n, t in dict(S=S, P=P, D=D, B=B).items():
+            self.register_buffer(n, t)
+        self.tau_mass, self.tau_m2, self.tau_c2 = float(tau_mass), float(tau_margin) ** 2, float(2 * tau_conf - 1) ** 2
+        self.variant = variant
+
+    def _gt(self, x, t):
+        if self.variant == "cmp":
+            return (x > t).float()
+        return torch.clamp((x - t) * K_SHARP, 0, 1)
+
+    def forward(self, p, e2, return_mask=False):
+        pp = p @ self.S                                  # [N,2K] (p_a, p_b)
+        mass = pp @ self.P                               # [N,K]  p_a + p_b
+        diff = pp @ self.D                               # [N,K]  p_a - p_b
+        q = torch.sigmoid(e2 @ self.D) @ self.D.t() + self.B  # [N,2K] (q_a, 1-q_a)
+        qd = q @ self.D
+        m = (self._gt(mass, self.tau_mass)
+             * self._gt(self.tau_m2 - diff * diff, 0.0)
+             * self._gt(qd * qd - self.tau_c2, 0.0))     # [N,K]
+        out = p + ((mass @ self.P.t()) * q - pp) * (m @ self.P.t()) @ self.S.t()
+        return (out, m) if return_mask else out
+
+
+class GatedSushiNet(nn.Module):
+    """合并后的部署模型：主模型（backbone + 400 类 FC，原样）+ 专家小 head + Gate（阈值是常量）。
+    输入/输出与原模型相同：图片 → 400 类。backbone 只跑一次。"""
+
+    def __init__(self, main, expert_head, pair_idx, gate_cfg, variant="cmp", output="prob"):
+        super().__init__()
+        self.main = main
+        C = main.get_classifier().out_features
+        # 把专家 head 的行按 (a0,b0,a1,b1,...) 重新排列，存成普通 Linear
+        slot = {c: i for i, c in enumerate(expert_head.cls_idx.tolist())}
+        rows = [slot[c] for a, b in pair_idx for c in (a, b)]
+        self.expert_fc = nn.Linear(expert_head.fc.in_features, len(rows))
+        with torch.no_grad():
+            self.expert_fc.weight.copy_(expert_head.fc.weight[rows])
+            self.expert_fc.bias.copy_(expert_head.fc.bias[rows])
+        self.gate = Gate(pair_idx, C, gate_cfg["tau_mass"], gate_cfg["tau_margin"], gate_cfg["tau_conf"], variant)
+        self.output = output
+
+    def forward(self, x):
+        f = features(self.main, x)
+        p = F.softmax(self.main.get_classifier()(f), dim=1)
+        out = self.gate(p, self.expert_fc(f))
+        if self.output == "logprob":  # 现场若在模型外再做 softmax，用这个：softmax(logprob) = prob
+            return torch.log(torch.clamp(out, min=1e-12))
+        return out
+
+
+# ---------------- 校准 / 评估的公共部分 ----------------
 @torch.no_grad()
 def collect(main, expert, loader, dev):
-    """缓存主模型概率与专家 logits，校准时不必重复前向"""
+    """缓存主模型概率与专家 logits（backbone 只跑一次），校准时不必重复前向"""
     P, E, Y = [], [], []
     for x, y in loader:
         f = features(main, x.to(dev))
@@ -257,29 +322,27 @@ def collect(main, expert, loader, dev):
     return torch.cat(P), torch.cat(E), torch.cat(Y)
 
 
-def simulate(P, E, Y, group_of, tm, tc):
-    top2p, top2 = P.topk(2, dim=1)
-    t1, t2 = top2[:, 0], top2[:, 1]
-    g1, g2 = group_of[t1], group_of[t2]
-    hit = (g1 >= 0) & (g1 == g2) & ((top2p[:, 0] - top2p[:, 1]) < tm)
-    pe = torch.stack([E.gather(1, t1[:, None]), E.gather(1, t2[:, None])], 1).squeeze(2).softmax(1)
-    pred = torch.where(hit & (pe[:, 1] > tc), t2, t1)
-    base_ok, new_ok = t1 == Y, pred == Y
-    return {"tau_margin": tm, "tau_conf": tc, "gated": int(hit.sum()),
+def simulate(P, E, Y, pair_idx, tmass, tm, tc):
+    cols = [c for a, b in pair_idx for c in (a, b)]
+    gate = Gate(pair_idx, P.shape[1], tmass, tm, tc, "cmp")
+    out, m = gate(P, E[:, cols], return_mask=True)
+    base, pred = P.argmax(1), out.argmax(1)
+    base_ok, new_ok = base == Y, pred == Y
+    return {"tau_mass": tmass, "tau_margin": tm, "tau_conf": tc, "gated": int(m.sum()),
+            "changed": int((base != pred).sum()),
             "pos_flip": int((~base_ok & new_ok).sum()), "neg_flip": int((base_ok & ~new_ok).sum()),
             "acc_base": base_ok.float().mean().item(), "acc_new": new_ok.float().mean().item()}
 
 
-def _setup(args):
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+def _setup(args, dev=None):
+    dev = dev or ("cuda" if torch.cuda.is_available() else "cpu")
     c2i = datasets.ImageFolder(f"{args.data}/train").class_to_idx
     C = len(c2i)
-    group_of, _, _ = build_groups(c2i, PAIRS)
     main = load_model(args.main_ckpt, C).to(dev).eval()
     ck = torch.load(args.expert_ckpt, map_location="cpu")
     expert = ExpertHead(main.num_features, C, ck["pair_cls"]).to(dev).eval()
     expert.load_state_dict(ck["head"])
-    return dev, c2i, group_of, main, expert
+    return dev, c2i, pair_index(c2i, PAIRS), main, expert
 
 
 def _loader(path, c2i, args):
@@ -290,32 +353,83 @@ def _loader(path, c2i, args):
 
 # ---------------- 2) 校准阈值 ----------------
 def calibrate(args):
-    dev, c2i, group_of, main, expert = _setup(args)
+    dev, c2i, pidx, main, expert = _setup(args)
     P, E, Y = collect(main, expert, _loader(args.calib_dir, c2i, args), dev)
-    rows = [simulate(P, E, Y, group_of, tm, tc)
+    rows = [simulate(P, E, Y, pidx, tmass, tm, tc)
+            for tmass in [0.8, 0.9, 0.95]
             for tm in [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.01]
             for tc in [0.5, 0.6, 0.7, 0.8, 0.9, 0.95]]
     ok = [r for r in rows if r["neg_flip"] <= args.max_neg_flip]
     best = max(ok, key=lambda r: (r["pos_flip"] - r["neg_flip"], -r["neg_flip"], -r["gated"]))
-    for r in sorted(rows, key=lambda r: r["neg_flip"] - r["pos_flip"])[:10]:
+    for r in sorted(rows, key=lambda r: (r["neg_flip"] - r["pos_flip"], r["gated"]))[:10]:
         print(r)
     print("chosen:", best)
     if best["pos_flip"] <= best["neg_flip"]:
         print("注意：专家没有净收益，建议不要上线，或先改进专家")
-    json.dump({"tau_margin": best["tau_margin"], "tau_conf": best["tau_conf"]}, open(args.out, "w"))
+    json.dump({k: best[k] for k in ("tau_mass", "tau_margin", "tau_conf")}, open(args.out, "w"))
 
 
 # ---------------- 3) 评估 ----------------
 def evaluate(args):
-    dev, c2i, group_of, main, expert = _setup(args)
+    dev, c2i, pidx, main, expert = _setup(args)
     g = json.load(open(args.gate))
     P, E, Y = collect(main, expert, _loader(args.eval_dir, c2i, args), dev)
-    print(simulate(P, E, Y, group_of, g["tau_margin"], g["tau_conf"]))
+    print(simulate(P, E, Y, pidx, g["tau_mass"], g["tau_margin"], g["tau_conf"]))
+
+
+# ---------------- 4) 合并 + 导出 ----------------
+@torch.no_grad()
+def export(args):
+    """主模型 + 专家 head + 阈值 → 一个模型。保存 .pth，并（可选）导出 ONNX。"""
+    dev, c2i, pidx, main, expert = _setup(args, dev="cpu")
+    g = json.load(open(args.gate))
+    net = GatedSushiNet(main, expert, pidx, g, args.variant, args.output).eval()
+
+    # 检查 1：用真实图片对比"合并模型"和"主模型"——只有触发的样本会变，其他类概率完全不变
+    if args.check_dir:
+        ds = datasets.ImageFolder(args.check_dir, EVAL_TF)
+        x = torch.stack([ds[i][0] for i in range(0, len(ds), max(1, len(ds) // 64))])
+        f = features(main, x)
+        p = F.softmax(main.get_classifier()(f), 1)
+        out, m = net.gate(p, net.expert_fc(f), return_mask=True)
+        cols = sorted({c for ab in pidx for c in ab})
+        others = torch.ones(p.shape[1], dtype=torch.bool); others[cols] = False
+        d = (out - p)[:, others].abs()
+        print(f"check: {len(x)} imgs, gated={int(m.sum())}, top1 changed={int((out.argmax(1) != p.argmax(1)).sum())}, "
+              f"non-pair max diff={(d.max().item() if d.numel() else 0.0):.2e}")
+
+    torch.save({"state_dict": net.state_dict(), "pairs": PAIRS, "pair_idx": pidx, "gate": g,
+                "variant": args.variant, "output": args.output}, args.out)
+    print(f"saved merged model -> {args.out}")
+
+    if args.onnx:
+        dummy = torch.randn(1, 3, SIZE, SIZE)
+        torch.onnx.export(net, dummy, args.onnx, opset_version=args.opset, input_names=["input"],
+                          output_names=["output"], dynamo=False)
+        try:
+            import onnx, onnxruntime as ort
+            model = onnx.load(args.onnx); onnx.checker.check_model(model)
+            o = ort.InferenceSession(args.onnx, providers=["CPUExecutionProvider"]).run(None, {"input": dummy.numpy()})[0]
+            print("ONNX ops:", sorted({n.op_type for n in model.graph.node}))
+            print(f"onnxruntime vs torch max diff: {np.abs(o - net(dummy).numpy()).max():.2e}")
+        except ImportError:
+            print("（未安装 onnx/onnxruntime，跳过 ONNX 检查）")
+        print(f"exported ONNX -> {args.onnx}")
+
+
+def load_merged(path, num_classes):
+    """读回合并后的 .pth（需要本文件里的 GatedSushiNet 定义）"""
+    ck = torch.load(path, map_location="cpu")
+    main = timm.create_model("tf_efficientnet_lite1", num_classes=num_classes)
+    head = ExpertHead(main.num_features, num_classes, sorted({c for ab in ck["pair_idx"] for c in ab}))
+    net = GatedSushiNet(main, head, [tuple(ab) for ab in ck["pair_idx"]], ck["gate"], ck["variant"], ck["output"])
+    net.load_state_dict(ck["state_dict"])
+    return net.eval()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["train", "calibrate", "evaluate"])
+    ap.add_argument("mode", choices=["train", "calibrate", "evaluate", "export"])
     ap.add_argument("--data", required=True)
     ap.add_argument("--main_ckpt", required=True)
     ap.add_argument("--expert_ckpt")
@@ -332,7 +446,14 @@ if __name__ == "__main__":
     ap.add_argument("--hard_margin", type=float, default=0.5)
     ap.add_argument("--max_neg_flip", type=int, default=0, help="校准时允许的'对改错'上限")
     ap.add_argument("--workers", type=int, default=4)
+    # export
+    ap.add_argument("--onnx", help="同时导出 ONNX 的路径")
+    ap.add_argument("--opset", type=int, default=11)
+    ap.add_argument("--variant", choices=["cmp", "clip"], default="cmp", help="按 CVflow 测试结果选择")
+    ap.add_argument("--output", choices=["prob", "logprob"], default="prob",
+                    help="prob=直接输出 softmax 概率；logprob=现场模型外还会再做 softmax 时用")
+    ap.add_argument("--check_dir", help="export 时用这些图检查其他类是否完全不变（如 DATA/val）")
     a = ap.parse_args()
     if a.pairs:
         PAIRS = [g.split(",") for g in a.pairs.split(";")]
-    {"train": train, "calibrate": calibrate, "evaluate": evaluate}[a.mode](a)
+    {"train": train, "calibrate": calibrate, "evaluate": evaluate, "export": export}[a.mode](a)
